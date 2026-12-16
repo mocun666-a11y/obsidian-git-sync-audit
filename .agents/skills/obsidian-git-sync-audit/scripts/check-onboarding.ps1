@@ -36,6 +36,7 @@ $task=Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue
 $table=[ordered]@{
  powerShell=$PSVersionTable.PSVersion.ToString()
  git=$gitVer
+ gitMeetsSyncMinimum=($gitVer -and [version]$gitVer -ge [version]'2.38')
  gitCredentialManager=$gcm
  python=$py
  pythonMeetsGeneratorMinimum=($py -and [version]$py -ge [version]'3.10')

@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
  [Parameter(Mandatory)][string]$Vault,
- [ValidateSet('Setup','Run','Disable')][string]$Mode='Setup',
+ [ValidateSet('Setup','Run','Disable','Update')][string]$Mode='Setup',
  [string]$Repository,
  [string]$Branch='obsidian-sync',
  [switch]$CreateBranch,
@@ -55,12 +55,59 @@ function Allowed([string]$p) {
  if((Split-Path $p -Leaf) -clike '.*'){return ($p -cmatch '(^|/)\.gitkeep$')}
  return ($p -match '(?i)\.md$')
 }
+# Git -z supplies raw paths, including spaces, rather than C-style quoted text.
+function NulRecords([object[]]$rows) {
+ if(-not $rows.Count){return}
+ $raw=$rows -join ''
+ if(-not $raw.EndsWith([char]0)){throw 'Invalid Git path output; sync stopped.'}
+ $raw.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)
+}
+function DiffNames { NulRecords @(Git diff --no-renames --name-only -z @args) }
 function CheckTree([string]$ref) {
  $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
- foreach($row in @(Git ls-tree -r --full-tree $ref)){
+ foreach($row in @(NulRecords @(Git ls-tree -r --full-tree -z $ref))){
   $parts=$row -split ([string][char]9),2
   if($parts.Count -ne 2 -or $parts[0] -notmatch '^100644 blob [a-f0-9]{40}$' -or -not(Allowed $parts[1]) -or -not$seen.Add($parts[1])){throw 'Unsupported path, executable, symlink, submodule, or filename collision. Use a dedicated notes-only branch.'}
  }
+}
+function Confirm-GitVersion {
+ $msg=(Git --version) -join ' '
+ if($msg -notmatch '^git version (\d+\.\d+(?:\.\d+)?)' -or [version]$Matches[1] -lt [version]'2.38'){throw 'Git 2.38 or newer is required.'}
+}
+function Assert-NoOverlap([string[]]$left,[string[]]$right,[string]$message){
+ foreach($a in $left){
+  foreach($b in $right){
+   if($a -ieq $b -or $a.StartsWith($b+'/',[StringComparison]::OrdinalIgnoreCase) -or $b.StartsWith($a+'/',[StringComparison]::OrdinalIgnoreCase)){throw $message}
+  }
+ }
+}
+function Check-Incoming([string]$baseRef,[string]$remoteRef) {
+ if(@(DiffNames --diff-filter=D $baseRef $remoteRef).Count){throw 'Incoming deletion or rename requires review.'}
+ $changed=@(DiffNames $baseRef $remoteRef)
+ foreach($p in $changed){GuardPath (Join-Path $Vault $p)}
+ $changed
+}
+function Integrate-Remote([string]$remoteRef){
+ $localHead=Git rev-parse HEAD
+ if($localHead -ceq $remoteRef){return}
+ $fork=Git merge-base $localHead $remoteRef
+ if($fork -ceq $remoteRef){return}
+ $incoming=@(Check-Incoming $fork $remoteRef)
+ if($fork -ceq $localHead){
+  Git merge --ff-only --no-autostash --no-overwrite-ignore $remoteRef|Out-Null
+ }else{
+  if(@(DiffNames --diff-filter=D $fork $localHead).Count){throw 'Outgoing deletion or rename requires review.'}
+  $outgoing=@(DiffNames $fork $localHead)
+  Assert-NoOverlap -left $outgoing -right $incoming -message 'Both devices changed the same path or folder/file boundary. Both versions retained.'
+  # Git writes candidate objects without editing the index or checkout. A failed
+  # merge-tree leaves both heads and all notes intact; never try to force it.
+  $tree=@(Git merge-tree --write-tree $localHead $remoteRef)
+  if($tree.Count -ne 1 -or $tree[0] -cnotmatch '^[a-f0-9]{40}$'){throw 'Could not safely reconcile; both versions retained.'}
+  CheckTree $tree[0]
+  $merge=Git commit-tree $tree[0] -p $localHead -p $remoteRef -m 'Reconcile nonoverlapping Obsidian changes'
+  Git merge --ff-only --no-autostash --no-overwrite-ignore $merge|Out-Null
+ }
+ $script:received=$true
 }
 function CheckSecret([string]$value){
  if($value -match '(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|AKIA)[A-Za-z0-9_-]{16,}|(?:password|api[_ -]?key|access[_ -]?token)\s*[:=]\s*["''][A-Za-z0-9_-]{12,}'){throw 'Possible credential in an outgoing file. Nothing was pushed.'}
@@ -84,6 +131,25 @@ function VBString([string]$s) {
 }
 $lock=$null
 try {
+ if($Mode -eq 'Update'){
+  if($EnableSchedule -or $CreateBranch -or $Repository -or -not(Test-Path -LiteralPath $cfg -PathType Leaf)){throw 'Update only an existing Skill-managed checkout, without provisioning flags.'}
+  $managed=Get-Content -LiteralPath $cfg -Raw -Encoding UTF8|ConvertFrom-Json
+  if($managed.root -ine $Vault -or $managed.host -ine $env:COMPUTERNAME){throw 'Wrong host or managed checkout.'}
+  $existing=Join-Path $state 'sync.ps1';GuardPath $existing
+  if(-not(Test-Path -LiteralPath $existing -PathType Leaf) -or -not $PSCommandPath){throw 'Installed worker or verified update file not found.'}
+  try{$lock=[IO.File]::Open((Join-Path $state 'run.lock'),'OpenOrCreate','ReadWrite','None')}catch{throw 'The worker is busy; retry once it finishes.'}
+  $sha=(Get-FileHash -LiteralPath $PSCommandPath).Hash
+  if((Get-FileHash -LiteralPath $existing).Hash -ceq $sha){Log 'Worker is already up to date; task unchanged.';return}
+  $suffix=[guid]::NewGuid().ToString('N')
+  $backup=Join-Path $state ("sync-before-update-$suffix.ps1")
+  $incoming=Join-Path $state ("sync-update-$suffix.tmp")
+  Copy-Item -LiteralPath $existing -Destination $backup
+  Copy-Item -LiteralPath $PSCommandPath -Destination $incoming
+  if((Get-FileHash -LiteralPath $incoming).Hash -cne $sha){throw 'Update copy verification failed; worker unchanged.'}
+  [IO.File]::Move($incoming,$existing,$true)
+  Log 'Worker updated; previous worker backed up; task and vault content unchanged.'
+  return
+ }
  if($Mode -eq 'Disable'){
   if(-not(Test-Path -LiteralPath $cfg -PathType Leaf)){throw 'No Skill-managed checkout here.'}
   $n=TaskName;$t=Get-ScheduledTask -TaskName $n
@@ -104,7 +170,7 @@ try {
   $script:gitExe=(Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
   $url="https://github.com/$Repository.git"
   $requested=$Vault;$Vault=$parent
-  try{$m=PrivateRepo $Repository}finally{$Vault=$requested}
+  try{Confirm-GitVersion; $m=PrivateRepo $Repository}finally{$Vault=$requested}
   if($m.default_branch -ieq $Branch){throw 'Do not use the repository default branch.'}
   if($EnableSchedule -and (Get-ScheduledTask -TaskName (TaskName) -ErrorAction SilentlyContinue)){throw 'A task already uses this location; nothing was replaced.'}
   New-Item -Path $Vault -ItemType Directory|Out-Null
@@ -152,6 +218,7 @@ try {
  try{$lock=[IO.File]::Open((Join-Path $state 'run.lock'),'OpenOrCreate','ReadWrite','None')}catch{throw 'Already running, or lock unavailable.'}
  $url="https://github.com/$($c.repo).git"
  if((Git branch --show-current) -cne $c.branch -or (Git remote get-url --push origin) -cne $url -or (Git remote get-url origin) -cne $url){throw 'Branch or remote changed. No transfer.'}
+ Confirm-GitVersion
  $m=PrivateRepo $c.repo $c.id
  if($m.default_branch -ieq $c.branch){throw 'Branch became the default. No transfer.'}
  $h=Git rev-parse HEAD
@@ -159,11 +226,13 @@ try {
  Git fetch --no-tags origin $ref|Out-Null
  $remote=Git rev-parse FETCH_HEAD
  CheckTree $h;CheckTree $remote
- $d=(Git rev-list --left-right --count "$h...$remote") -split '\s+'
- if([int]$d[0] -and [int]$d[1]){throw 'Histories diverged. Both sides retained; resolve manually.'}
- if([int]$d[1] -and @(Git diff --diff-filter=D --name-only --no-renames HEAD $remote).Count){throw 'Incoming deletion or rename requires review.'}
+ $fork=Git merge-base $h $remote
+ $incoming=@(Check-Incoming $fork $remote)
+ if(@(DiffNames --diff-filter=D $fork $h).Count){throw 'Outgoing deletion or rename requires review.'}
+ Assert-NoOverlap -left @(DiffNames $fork $h) -right $incoming -message 'Both devices changed the same path or folder/file boundary. Both versions retained.'
  $paths=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
- foreach($row in @(Git status --porcelain=v1 --no-renames --untracked-files=all)){
+ foreach($row in @(NulRecords @(Git status --porcelain=v1 --no-renames --untracked-files=all -z))){
+  if($row.Length -lt 4 -or $row[2] -ne ' '){throw 'Invalid Git status record.'}
   $xy=$row.Substring(0,2);$p=$row.Substring(3)
   if($xy -notin @('??',' M',' D')){throw 'Existing staged or unresolved changes require review.'}
   if(-not(Allowed $p)){continue}
@@ -173,19 +242,31 @@ try {
   CheckSecret ([IO.File]::ReadAllText($local,$utf8))
   [void]$paths.Add($p)
  }
- if([int]$d[1]){
-  foreach($p in @(Git diff --name-only --no-renames HEAD $remote)){GuardPath (Join-Path $Vault $p);if($paths.Contains($p)){throw 'Both sides changed the same path. Neither draft was overwritten.'}}
-  Git merge --ff-only $remote|Out-Null
- }
+ Assert-NoOverlap -left @($paths | ForEach-Object {$_}) -right $incoming -message 'Both devices changed the same path or folder/file boundary. Both versions retained.'
  foreach($p in $paths){Git add -- $p|Out-Null}
- foreach($p in @(Git diff --cached --name-only)){if(-not(Allowed $p)){throw 'Out-of-scope staged file; nothing pushed.'};CheckSecret ((Git show ":$p") -join [char]10)}
- if(@(Git diff --cached --name-only).Count){Git commit -m 'Sync approved Obsidian notes'|Out-Null}
- $new=Git rev-parse HEAD
- if($new -cne $remote){
-  CheckTree $new
-  if(@(Git diff --diff-filter=D --name-only --no-renames $remote $new).Count){throw 'Outgoing deletion or rename requires review.'}
-  foreach($p in @(Git diff --name-only --no-renames $remote $new)){CheckSecret ((Git show "HEAD:$p") -join [char]10)}
-  Git push origin "HEAD:$ref"|Out-Null
+ $staged=@(DiffNames --cached)
+ foreach($p in $staged){
+  if(-not(Allowed $p) -or -not $paths.Contains($p)){throw 'Unapproved path in index; nothing pushed.'}
+  CheckSecret ((Git show ":$p") -join [char]10)
  }
- Log "OK received=$([int]$d[1] -gt 0) sent=$($new -cne $remote) head=$new"
+ if($staged.Count){Git commit -m 'Sync approved Obsidian notes'|Out-Null}
+ $script:received=$false;$sent=$false
+ for($attempt=0;$attempt -lt 2;$attempt++){
+  Integrate-Remote $remote
+  $new=Git rev-parse HEAD
+  if($new -ceq $remote){break}
+  CheckTree $new
+  if(@(DiffNames --diff-filter=D $remote $new).Count){throw 'Outgoing deletion or rename requires review.'}
+  foreach($p in @(DiffNames $remote $new)){CheckSecret ((Git show "HEAD:$p") -join [char]10)}
+  try{Git push origin "HEAD:$ref"|Out-Null;$sent=$true;break}
+  catch{
+   if($attempt -gt 0){throw}
+   Git fetch --no-tags origin $ref|Out-Null
+   $next=Git rev-parse FETCH_HEAD
+   if($next -ceq $remote){throw 'Push failed and the remote did not advance. Local changes remain saved.'}
+   CheckTree $next
+   $remote=$next
+  }
+ }
+ Log "OK received=$script:received sent=$sent head=$new"
 }catch{if($lock){Log ('STOP '+$_.Exception.Message)};throw}finally{if($lock){$lock.Dispose()}}

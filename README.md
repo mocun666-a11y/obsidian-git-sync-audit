@@ -13,3 +13,6 @@
 - [Windows 自动同步说明](.agents/skills/obsidian-git-sync-audit/references/windows-auto-sync.md)
 
 **这个公开仓库只放安装文件。** 你的笔记存在你自己的仓库；同步要求目标是明确授权的私有 GitHub 仓库和独立分支。安装 Skill 不会自动开启同步或上传笔记。不要把插件凭据或个人资料提交到这个公开仓库。
+
+
+**已使用旧版自动同步？** 更新 Skill 后，再按上面的自动同步说明更新各台的本地工作脚本。仅替换 Skill 文件不会更新已经注册的任务。
